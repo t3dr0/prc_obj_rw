@@ -51,8 +51,16 @@ git submodule.
 ## obj_export
 
 ```
-nano_prc_obj_export <input.pdf|input.prc> <output.obj>
+nano_prc_obj_export [--quality fast|medium|exact] [--exact-geom-only] <input.pdf|input.prc> <output.obj>
 ```
+
+Exact geometry: a part that has no stored tessellation is made from its exact geometry (the B-rep) by
+nanoPRC and written like any other, placed by the model tree, with its face colours as materials.
+`--quality` says how finely that geometry is tessellated: `fast` (the default), `medium` (about twice the
+triangles) or `exact` (the finest and slowest). `--exact-geom-only` makes every part from its exact geometry
+and ignores the stored tessellations, to see what the exact geometry gives. If it fails, or the file has
+none, nothing has been written yet and the stored tessellations are used instead, with a warning. The
+wire edges of a body are not written.
 
 Writes OBJ, MTL and PNG texture files, de-duplicating identical textures. A texture larger than
 2^28 bytes, or with other than 1 to 4 channels, is not written: the PNG writer, stb_image_write

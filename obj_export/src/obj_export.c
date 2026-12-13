@@ -198,7 +198,9 @@ static void write_mtl_material(FILE *mtl_out, const char *mat_name, const prc_ap
    without them, the parts of an assembly pile up at the origin. */
 typedef struct
 {
-    uint32_t tess;
+    uint32_t tess;          /* the stored tessellation, when exact is NULL */
+    prc_api_tess *exact;    /* else the exact geometry tessellation nanoPRC made (PRC_API_EXACT_GEOM) */
+    uint32_t exact_index;   /* its place in the exact geometry table */
     prc_api_transform xform;
 } tess_instance;
 
@@ -208,7 +210,8 @@ typedef struct
     size_t count, cap;
 } instance_list;
 
-static int add_instance(instance_list *l, uint32_t tess, const prc_api_transform *xform)
+static int add_instance(instance_list *l, uint32_t tess, prc_api_tess *exact, uint32_t exact_index,
+    const prc_api_transform *xform)
 {
     if (l->count == l->cap)
     {
@@ -223,6 +226,8 @@ static int add_instance(instance_list *l, uint32_t tess, const prc_api_transform
         l->cap = cap;
     }
     l->items[l->count].tess = tess;
+    l->items[l->count].exact = exact;
+    l->items[l->count].exact_index = exact_index;
     l->items[l->count].xform = *xform;
     l->count++;
     return 0;
@@ -267,8 +272,8 @@ typedef struct
  * removed draws them too.
  */
 static int collect_instances(prc_context *ctx, prc_api_data data, const prc_api_product *node,
-    prc_api_transform parent, int removed, uint32_t total_tessellations, instance_list *out,
-    uint8_t *tess_drawn)
+    prc_api_transform parent, int removed, uint32_t total_tessellations, prc_api_tess *tesses_exact,
+    uint32_t num_exact, instance_list *out, uint8_t *tess_drawn)
 {
     prc_api_transform world = parent;
     size_t k;
@@ -323,12 +328,23 @@ static int collect_instances(prc_context *ctx, prc_api_data data, const prc_api_
                 }
                 else
                 {
-                    if (add_instance(out, item->part_detail_index, &v.xform) != 0)
+                    if (add_instance(out, item->part_detail_index, NULL, 0, &v.xform) != 0)
                     {
                         free(stack);
                         return -1;
                     }
                     tess_drawn[item->part_detail_index] = TESS_DRAWN;
+                }
+            }
+            /* Exact geometry nanoPRC tessellated for this item: it has no stored tessellation, or
+               --exact-geom-only was given. The API points the item at it. */
+            if (item->tess != NULL && item->tess->type == PRC_API_EXACT_GEOM && !v.removed &&
+                item->tess >= tesses_exact && item->tess < tesses_exact + num_exact)
+            {
+                if (add_instance(out, 0, item->tess, (uint32_t)(item->tess - tesses_exact), &v.xform) != 0)
+                {
+                    free(stack);
+                    return -1;
                 }
             }
             for (ri = item->num_rep_items; ri > 0; ri--)
@@ -355,8 +371,8 @@ static int collect_instances(prc_context *ctx, prc_api_data data, const prc_api_
 
     for (k = 0; k < node->num_children; k++)
     {
-        if (collect_instances(ctx, data, &node->children[k], world, removed, total_tessellations, out,
-                tess_drawn) != 0)
+        if (collect_instances(ctx, data, &node->children[k], world, removed, total_tessellations,
+                tesses_exact, num_exact, out, tess_drawn) != 0)
         {
             return -1;
         }
@@ -598,6 +614,69 @@ static void process_and_write_obj_triangle(FILE* obj_out, prc_api_vertex v1, prc
 }
 
 /**
+ * @brief Writes the triangles of one graphic primitive (triangles, strip or fan) of a face.
+ * Indices that lie outside the face's vertices are skipped.
+ */
+static void write_primitive(FILE *obj_out, const prc_api_graphic_primitive *primitive,
+    const prc_api_tess_vertex_buffer *buf, const prc_api_transform *xform, int mirror,
+    const face_shading *shade, uint32_t *v_count, uint32_t *vt_count, uint32_t *vn_count)
+{
+    size_t m;
+
+    if (primitive->type == PRC_API_TRIANGLES)
+    {
+        for (m = 0; m + 2 < primitive->num_indices; m += 3)
+        {
+            uint32_t i0 = primitive->indices[m], i1 = primitive->indices[m + 1], i2 = primitive->indices[m + 2];
+
+            if (i0 < buf->num_vertices && i1 < buf->num_vertices && i2 < buf->num_vertices)
+            {
+                process_and_write_obj_triangle(obj_out, buf->vertices[i0], buf->vertices[i1], buf->vertices[i2],
+                    xform, mirror, shade, v_count, vt_count, vn_count);
+            }
+        }
+    }
+    else if (primitive->type == PRC_API_STRIP)
+    {
+        for (m = 2; m < primitive->num_indices; m++)
+        {
+            uint32_t i0, i1, i2;
+
+            if (m % 2 == 0)
+            {
+                i0 = primitive->indices[m - 2];
+                i1 = primitive->indices[m - 1];
+                i2 = primitive->indices[m];
+            }
+            else
+            {
+                i0 = primitive->indices[m - 1];
+                i1 = primitive->indices[m - 2];
+                i2 = primitive->indices[m];
+            }
+            if (i0 < buf->num_vertices && i1 < buf->num_vertices && i2 < buf->num_vertices)
+            {
+                process_and_write_obj_triangle(obj_out, buf->vertices[i0], buf->vertices[i1], buf->vertices[i2],
+                    xform, mirror, shade, v_count, vt_count, vn_count);
+            }
+        }
+    }
+    else if (primitive->type == PRC_API_FAN)
+    {
+        for (m = 2; m < primitive->num_indices; m++)
+        {
+            uint32_t i0 = primitive->indices[0], i1 = primitive->indices[m - 1], i2 = primitive->indices[m];
+
+            if (i0 < buf->num_vertices && i1 < buf->num_vertices && i2 < buf->num_vertices)
+            {
+                process_and_write_obj_triangle(obj_out, buf->vertices[i0], buf->vertices[i1], buf->vertices[i2],
+                    xform, mirror, shade, v_count, vt_count, vn_count);
+            }
+        }
+    }
+}
+
+/**
  * @brief 1 if a face's vertices are not all drawn in the same colour (see
  * face_shading), with uniform set to white for the face's Kd. Otherwise 0,
  * with that one colour in uniform.
@@ -623,6 +702,112 @@ static int face_colors_vary(const prc_api_tess_vertex_buffer *buf, const face_sh
     }
     memcpy(uniform, first, sizeof(first));
     return 0;
+}
+
+/* Returned by run_export when --exact-geom-only was asked for and the exact geometry could not give a model
+   (it failed, or the file has none), before anything was written: main then tries the stored tessellations. */
+#define RC_EXACT_UNUSABLE 2
+
+/**
+ * @brief Writes one exact-geometry tessellation (PRC_API_EXACT_GEOM), which nanoPRC made from a body's exact
+ * geometry at the quality set for the context, placed by xform. Its faces are numbered across its shells, as
+ * prc_api_get_face_vertices and prc_api_get_graphics_primitive number them. A face's colour and material come
+ * from the face; exact geometry carries no textures. The wire edges of a body are lines and are left out.
+ * The materials are written the first time the object is drawn (write_materials), and named by the object's
+ * index in the exact geometry table so a later place can use them.
+ */
+static void write_exact_instance(prc_context *ctx, prc_api_data data, FILE *obj_out, FILE *mtl_out,
+    const tess_instance *inst, int write_materials, uint32_t *v_count, uint32_t *vt_count, uint32_t *vn_count,
+    uint32_t *colored_count)
+{
+    prc_api_tess *tess = inst->exact;
+    int mirror = transform_mirrors(&inst->xform);
+    uint32_t flat = 0;
+    uint32_t s;
+    size_t i;
+
+    fprintf(obj_out, "\n# Part: exact geometry %u\n", inst->exact_index);
+    for (s = 0; s < (uint32_t)tess->num_shells; s++)
+    {
+        for (i = 0; i < tess->shells[s].num_faces; i++, flat++)
+        {
+            const prc_api_face *face = &tess->shells[s].shell_faces[i];
+            prc_api_vertex *vertices = NULL;
+            uint32_t num_vertices = 0;
+            prc_api_tess_vertex_buffer buf;
+            prc_api_material face_material;
+            face_shading shade;
+            float uniform[3];
+            char mat_id[128];
+            size_t p;
+
+            if (face->is_exact_geom_wire)
+            {
+                continue;
+            }
+            if (prc_api_get_face_vertices(ctx, tess, flat, &num_vertices, &vertices) < 0 || vertices == NULL ||
+                num_vertices == 0)
+            {
+                continue;
+            }
+            buf.num_vertices = num_vertices;
+            buf.capacity = num_vertices;
+            buf.vertices = vertices;
+
+            memset(&face_material, 0, sizeof(face_material));
+            shade.per_vertex_material = 0;
+            shade.material = NULL;
+            if (face->is_material)
+            {
+                prc_api_get_face_material(ctx, tess, &face_material, flat);
+                shade.material = &face_material;
+            }
+            shade.with_color = face_colors_vary(&buf, &shade, uniform);
+            if (shade.with_color && shade.material)
+            {
+                memcpy(uniform, shade.material->diffuse, sizeof(uniform));
+            }
+            if (shade.with_color && write_materials)
+            {
+                (*colored_count)++;
+            }
+            snprintf(mat_id, sizeof(mat_id), "mat_exact_%u_face_%u", inst->exact_index, flat);
+            if (write_materials)
+            {
+                prc_api_material mat;
+
+                if (shade.material)
+                {
+                    mat = *shade.material;
+                }
+                else
+                {
+                    prc_api_material fallback_mat = {
+                        .diffuse = { 1.00f, 1.00f, 1.00f },
+                        .specular = { 0.25f, 0.25f, 0.25f },
+                        .ambient = { 0.20f, 0.20f, 0.20f },
+                        .emissive = { 0.00f, 0.00f, 0.00f },
+                        .shininess = 0.032f,
+                        .diffuse_alpha = 1.0f
+                    };
+                    mat = fallback_mat;
+                }
+                memcpy(mat.diffuse, uniform, sizeof(mat.diffuse));
+                write_mtl_material(mtl_out, mat_id, &mat, "", 0);
+            }
+            fprintf(obj_out, "usemtl %s\n", mat_id);
+            for (p = 0; p < face->num_graphic_primitives; p++)
+            {
+                prc_api_graphic_primitive primitive;
+
+                if (prc_api_get_graphics_primitive(ctx, data, tess, flat, p, &primitive) < 0)
+                {
+                    continue;
+                }
+                write_primitive(obj_out, &primitive, &buf, &inst->xform, mirror, &shade, v_count, vt_count, vn_count);
+            }
+        }
+    }
 }
 
 /**
@@ -654,18 +839,17 @@ static void extract_stem_properties(const char *obj_path, char *out_stem_path, c
     out_stem_filename[max_len - 1] = '\0';
 }
 
-int main(int argc, char *argv[])
+/* Exports one file. exact_only: every part is made from its exact geometry and stored tessellations are
+   ignored; if that fails or gives nothing, RC_EXACT_UNUSABLE comes back with nothing written. Without it, a
+   part with no stored tessellation is made from its exact geometry all the same. */
+static int run_export(const char *input_path, const char *output_path, int have_quality,
+    prc_api_quality quality, int exact_only)
 {
-    if (argc != 3)
-    {
-        fprintf(stderr, "Usage: obj_export <input_file.prc> <output_file.obj>\n");
-        return 1;
-    }
-
-    const char *input_path = argv[1];
-    const char *output_path = argv[2];
-
     prc_context *ctx = NULL;
+    prc_api_tess *tesses_exact = NULL;
+    uint32_t exact_object_count = 0;
+    uint8_t *exact_materials_written = NULL;
+    uint32_t exact_drawn = 0;
     prc_api_data data = NULL;
     prc_api_product *model_tree = NULL;
     prc_api_tess *tesses = NULL;
@@ -720,14 +904,30 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    if (have_quality && prc_api_set_exact_geom_quality(ctx, quality) < 0)
+    {
+        fprintf(stderr, "Error: Failed to set the exact geometry quality.\n");
+        ret = 1;
+        goto cleanup;
+    }
+
     PRC_CHECK_RC(prc_api_prep_model_tree(ctx, data, &num_parts, &num_products, &num_markups),
                  "prc_api_prep_model_tree compilation failed");
 
     PRC_CHECK_RC(prc_api_create_model_tree(ctx, data, &model_tree, num_parts, num_products, num_markups),
                  "prc_api_create_model_tree node creation failed");
 
-    PRC_CHECK_RC(prc_api_get_number_tessellations(ctx, data, model_tree, &total_tessellations, &total_line_tessellations, &num_extra_geom_tess, 0),
-                 "prc_api_get_number_tessellations count retrieval failed");
+    {
+        int rc_count = prc_api_get_number_tessellations(ctx, data, model_tree, &total_tessellations,
+            &total_line_tessellations, &num_extra_geom_tess, (uint8_t)exact_only);
+
+        if (rc_count < 0)
+        {
+            fprintf(stderr, "Error: prc_api_get_number_tessellations count retrieval failed (code: %d)\n", rc_count);
+            ret = exact_only ? RC_EXACT_UNUSABLE : 1;
+            goto cleanup;
+        }
+    }
 
     if (total_tessellations > 0)
     {
@@ -770,6 +970,76 @@ int main(int argc, char *argv[])
         }
     }
 
+    /* The exact geometry: one object for each part that has some, with its shells and their faces. The shell and
+       face arrays are ours to allocate and free; the library fills them in and points each item at its object. */
+    if (num_extra_geom_tess > 0)
+    {
+        uint32_t tess_count = 0;
+
+        exact_object_count = prc_api_get_number_exact_geom_objects(ctx, data);
+        tesses_exact = calloc(exact_object_count ? exact_object_count : 1, sizeof(prc_api_tess));
+        exact_materials_written = calloc(exact_object_count ? exact_object_count : 1, 1);
+        if (!tesses_exact || !exact_materials_written)
+        {
+            fprintf(stderr, "Error: out of memory for the exact geometry tessellations.\n");
+            exact_object_count = 0;
+            ret = 1;
+            goto cleanup;
+        }
+        for (uint32_t k = 0; k < exact_object_count; k++)
+        {
+            uint32_t num_shells = prc_api_get_number_exact_geom_shells(ctx, data, k);
+
+            tesses_exact[k].num_shells = num_shells;
+            tesses_exact[k].shells = calloc(num_shells ? num_shells : 1, sizeof(prc_api_shell));
+            if (!tesses_exact[k].shells)
+            {
+                fprintf(stderr, "Error: out of memory for the exact geometry shells.\n");
+                ret = 1;
+                goto cleanup;
+            }
+            for (uint32_t j = 0; j < num_shells; j++)
+            {
+                uint32_t num_faces = prc_api_get_number_exact_geom_faces(ctx, data, k, j);
+
+                tesses_exact[k].shells[j].num_faces = num_faces;
+                tesses_exact[k].shells[j].shell_faces = calloc(num_faces ? num_faces : 1, sizeof(prc_api_face));
+                if (!tesses_exact[k].shells[j].shell_faces)
+                {
+                    fprintf(stderr, "Error: out of memory for the exact geometry faces.\n");
+                    ret = 1;
+                    goto cleanup;
+                }
+            }
+        }
+        for (uint32_t k = 0; k < exact_object_count; k++)
+        {
+            for (uint32_t j = 0; j < (uint32_t)tesses_exact[k].num_shells; j++)
+            {
+                for (uint32_t f = 0; f < (uint32_t)tesses_exact[k].shells[j].num_faces; f++)
+                {
+                    int rc_face = prc_api_get_exact_geometry_tessellation_vertices(ctx, data, model_tree, k, j, f,
+                        tess_count, tesses_exact);
+
+                    if (rc_face < 0)
+                    {
+                        fprintf(stderr, "Error: prc_api_get_exact_geometry_tessellation_vertices failed (code: %d)\n",
+                            rc_face);
+                        ret = exact_only ? RC_EXACT_UNUSABLE : 1;
+                        goto cleanup;
+                    }
+                    tess_count++;
+                }
+            }
+        }
+    }
+    if (exact_only && exact_object_count == 0)
+    {
+        fprintf(stderr, "Warning: the file has no exact geometry to tessellate.\n");
+        ret = RC_EXACT_UNUSABLE;
+        goto cleanup;
+    }
+
     if (total_tessellations > 0)
     {
         tess_drawn = calloc(total_tessellations, 1);
@@ -785,8 +1055,8 @@ int main(int argc, char *argv[])
     {
         prc_api_transform root_transform;
         prc_api_set_transform_identity(ctx, &root_transform);
-        if (collect_instances(ctx, data, model_tree, root_transform, 0, total_tessellations, &instances,
-                tess_drawn) != 0)
+        if (collect_instances(ctx, data, model_tree, root_transform, 0, total_tessellations, tesses_exact,
+                exact_object_count, &instances, tess_drawn) != 0)
         {
             fprintf(stderr, "Error: out of memory\n");
             ret = 1;
@@ -847,7 +1117,19 @@ int main(int argc, char *argv[])
 
     for (size_t n = 0; n < instances.count; n++)
     {
-        uint32_t i = instances.items[n].tess;
+        uint32_t i;
+
+        if (instances.items[n].exact)
+        {
+            uint32_t xi = instances.items[n].exact_index;
+
+            write_exact_instance(ctx, data, obj_file, mtl_file, &instances.items[n], !exact_materials_written[xi],
+                &global_v_counter, &global_vt_counter, &global_vn_counter, &colored_count);
+            exact_materials_written[xi] = 1;
+            exact_drawn++;
+            continue;
+        }
+        i = instances.items[n].tess;
         const prc_api_transform *xform = &instances.items[n].xform;
         int mirror = transform_mirrors(xform);
         int write_materials = !materials_written[i];
@@ -1048,89 +1330,15 @@ int main(int argc, char *argv[])
                     continue;
                 }
 
-                if (primitive.type == PRC_API_TRIANGLES)
-                {
-                    for (size_t idx = 0; idx + 2 < primitive.num_indices; idx += 3)
-                    {
-                        uint32_t i0 = primitive.indices[idx];
-                        uint32_t i1 = primitive.indices[idx + 1];
-                        uint32_t i2 = primitive.indices[idx + 2];
-
-                        if (i0 < vertex_buf->num_vertices && i1 < vertex_buf->num_vertices && i2 < vertex_buf->num_vertices)
-                        {
-                            // Update all triangle invocation references inside the primitive types parser loops:
-                            process_and_write_obj_triangle(obj_file,
-                                vertex_buf->vertices[i0],
-                                vertex_buf->vertices[i1],
-                                vertex_buf->vertices[i2],
-                                xform, mirror, &shade,
-                                &global_v_counter,
-                                &global_vt_counter,
-                                &global_vn_counter);
-                        }
-                    }
-                }
-                else if (primitive.type == PRC_API_STRIP)
-                {
-                    for (size_t m = 2; m < primitive.num_indices; m++)
-                    {
-                        uint32_t i0, i1, i2;
-                        if (m % 2 == 0)
-                        {
-                            i0 = primitive.indices[m - 2];
-                            i1 = primitive.indices[m - 1];
-                            i2 = primitive.indices[m];
-                        }
-                        else
-                        {
-                            i0 = primitive.indices[m - 1];
-                            i1 = primitive.indices[m - 2];
-                            i2 = primitive.indices[m];
-                        }
-
-                        if (i0 < vertex_buf->num_vertices && i1 < vertex_buf->num_vertices && i2 < vertex_buf->num_vertices)
-                        {
-                            // Update all triangle invocation references inside the primitive types parser loops:
-                            process_and_write_obj_triangle(obj_file,
-                                vertex_buf->vertices[i0],
-                                vertex_buf->vertices[i1],
-                                vertex_buf->vertices[i2],
-                                xform, mirror, &shade,
-                                &global_v_counter,
-                                &global_vt_counter,
-                                &global_vn_counter);
-                        }
-                    }
-                }
-                else if (primitive.type == PRC_API_FAN)
-                {
-                    for (size_t m = 2; m < primitive.num_indices; m++)
-                    {
-                        uint32_t i0 = primitive.indices[0];
-                        uint32_t i1 = primitive.indices[m - 1];
-                        uint32_t i2 = primitive.indices[m];
-
-                        if (i0 < vertex_buf->num_vertices && i1 < vertex_buf->num_vertices && i2 < vertex_buf->num_vertices)
-                        {
-                            // Update all triangle invocation references inside the primitive types parser loops:
-                            process_and_write_obj_triangle(obj_file,
-                                vertex_buf->vertices[i0],
-                                vertex_buf->vertices[i1],
-                                vertex_buf->vertices[i2],
-                                xform, mirror, &shade,
-                                &global_v_counter,
-                                &global_vt_counter,
-                                &global_vn_counter);
-                        }
-                    }
-                }
+                write_primitive(obj_file, &primitive, vertex_buf, xform, mirror, &shade,
+                    &global_v_counter, &global_vt_counter, &global_vn_counter);
             }
         }
     }
 
     printf("OBJ export completed successfully. Unique textures written: %zu. Total vertices: %u. "
-           "Faces with vertex colours: %u\n",
-           tracked_count, global_v_counter - 1, colored_count);
+           "Faces with vertex colours: %u. Exact geometry objects drawn: %u\n",
+           tracked_count, global_v_counter - 1, colored_count, exact_drawn);
 
 cleanup:
     if (tracked_textures)
@@ -1140,6 +1348,7 @@ cleanup:
     free(instances.items);
     free(tess_drawn);
     free(materials_written);
+    free(exact_materials_written);
     if (obj_file)
     {
         fclose(obj_file);
@@ -1152,7 +1361,7 @@ cleanup:
     {
         if (data)
         {
-            prc_api_release_data(ctx, data, tesses, total_tessellations, NULL, 0, NULL, 0, model_tree);
+            prc_api_release_data(ctx, data, tesses, total_tessellations, NULL, 0, tesses_exact, exact_object_count, model_tree);
         }
         prc_api_release_context(ctx);
     }
@@ -1166,6 +1375,80 @@ cleanup:
         }
         free(tesses);
     }
+    /* The shell and face arrays of the exact geometry are ours as well */
+    if (tesses_exact)
+    {
+        for (uint32_t k = 0; k < exact_object_count; k++)
+        {
+            if (tesses_exact[k].shells)
+            {
+                for (uint32_t j = 0; j < (uint32_t)tesses_exact[k].num_shells; j++)
+                {
+                    free(tesses_exact[k].shells[j].shell_faces);
+                }
+                free(tesses_exact[k].shells);
+            }
+        }
+        free(tesses_exact);
+    }
 
+    return ret;
+}
+
+int main(int argc, char *argv[])
+{
+    const char *input_path = NULL;
+    const char *output_path = NULL;
+    int have_quality = 0;
+    int exact_only = 0;
+    prc_api_quality quality = PRC_API_QUALITY_FAST;
+    int ret;
+
+    for (int a = 1; a < argc; a++)
+    {
+        if (strcmp(argv[a], "--exact-geom-only") == 0)
+        {
+            exact_only = 1;
+        }
+        else if (strcmp(argv[a], "--quality") == 0)
+        {
+            if (a + 1 >= argc || prc_api_quality_from_string(argv[a + 1], &quality) != 0)
+            {
+                fprintf(stderr, "Error: --quality takes fast, medium or exact\n");
+                return 1;
+            }
+            have_quality = 1;
+            a++;
+        }
+        else if (!input_path)
+        {
+            input_path = argv[a];
+        }
+        else if (!output_path)
+        {
+            output_path = argv[a];
+        }
+        else
+        {
+            input_path = NULL;
+            break;
+        }
+    }
+    if (!input_path || !output_path)
+    {
+        fprintf(stderr, "Usage: obj_export [--quality fast|medium|exact] [--exact-geom-only] <input_file.prc> <output_file.obj>\n"
+                        "  --quality LEVEL    how finely geometry stored only as exact geometry is tessellated;\n"
+                        "                     fast (the default), medium or exact\n"
+                        "  --exact-geom-only  make every part from its exact geometry, ignoring stored tessellations;\n"
+                        "                     if that fails, or the file has no exact geometry, the stored ones are used\n");
+        return 1;
+    }
+
+    ret = run_export(input_path, output_path, have_quality, quality, exact_only);
+    if (ret == RC_EXACT_UNUSABLE)
+    {
+        fprintf(stderr, "Warning: exact geometry could not be used for this file; using its stored tessellations.\n");
+        ret = run_export(input_path, output_path, have_quality, quality, 0);
+    }
     return ret;
 }
